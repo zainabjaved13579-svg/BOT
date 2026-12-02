@@ -15,3 +15,21 @@ test('/ticket theme-add and theme-remove use names instead of internal keys', ()
   assert.deepEqual(removeOptions, ['name']);
 });
 
+test('/ticket setup and giveaway start provide native role-based setup options', () => {
+  const ticket = commands.find(command => command.name === 'ticket');
+  const setup = ticket.options.find(option => option.name === 'setup');
+  assert.ok(setup);
+  assert.ok(setup.options.some(option => option.name === 'staff_role'));
+
+  const giveaway = commands.find(command => command.name === 'giveaway');
+  const start = giveaway.options.find(option => option.name === 'start');
+  assert.ok(start.options.some(option => option.name === 'required_role'));
+
+  const application = commands.find(command => command.name === 'application');
+  const applicationSetup = application.options.find(option => option.name === 'setup');
+  assert.deepEqual(
+    applicationSetup.options.filter(option => ['name', 'description', 'emoji', 'questions_enabled'].includes(option.name)).map(option => option.name),
+    ['name', 'description', 'emoji', 'questions_enabled']
+  );
+});
+
