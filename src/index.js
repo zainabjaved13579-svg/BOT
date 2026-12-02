@@ -2,6 +2,7 @@
   const {
     ActionRowBuilder,
     AttachmentBuilder,
+    AuditLogEvent,
     ButtonBuilder,
     ButtonStyle,
     ChannelType,
@@ -24,10 +25,12 @@
   const { randomInt, randomUUID } = require('node:crypto');
   const { pool, initializeDatabase, getGuildSettings, updateGuildSettings } = require('./db');
   const { createTextEmbed } = require('./embeds');
+  const { createDashboardServer } = require('./dashboard');
   const { createPdfBuffer } = require('./pdf');
   const { resolveYoutubeVideo } = require('./music');
   const {
     applyTemplate,
+    countRecentDestructiveActions,
     findUsedInvite,
     formatApplicationAnswers,
     getApplicationStep,
@@ -49,7 +52,7 @@
   const commandSchemas = require('./commands');
 
   const required = ['DISCORD_TOKEN', 'CLIENT_ID'];
-  const botName = 'Hawk Client';
+  const botName = 'Hawk Bot';
   for (const key of required) {
     if (!process.env[key]) throw new Error(`${key} is required.`);
   }
@@ -58,6 +61,7 @@
     intents: [
       GatewayIntentBits.Guilds,
       GatewayIntentBits.GuildMembers,
+      GatewayIntentBits.GuildModeration,
       GatewayIntentBits.GuildInvites,
       GatewayIntentBits.GuildMessages,
       GatewayIntentBits.MessageContent
@@ -70,6 +74,7 @@
   const inviteSnapshots = new Map();
   const inviteInitialization = new Map();
   const inviteTrackingQueues = new Map();
+  const moderationHoldQueues = new Map();
 
   async function saveInviteSnapshot(guildId, invites) {
     const previous = inviteSnapshots.get(guildId) || new Map();
@@ -168,9 +173,35 @@
   }
 
   async function requireCommandAccess(interaction, commandName) {
-    if (await hasCommandAccess(interaction, commandName)) return true;
-    await replyWithEmbed(interaction, 'Access denied', 'You are not authorized to use this management command.', { ephemeral: true });
+    if (await hasCommandAccess(interaction, commandName) ||
+        hasDiscordCommandPermission(interaction, commandName)) return true;
+    await replyWithEmbed(interaction, 'Access denied', `You need the relevant Discord permission or a role/member grant for \`/${commandName}\`.`, { ephemeral: true });
     return false;
+  }
+
+  function hasDiscordCommandPermission(interaction, commandName) {
+    const permissions = interaction.memberPermissions;
+    if (!permissions) return false;
+    if (permissions.has(PermissionFlagsBits.Administrator)) return true;
+    const requiredByCommand = {
+      refresh: [PermissionFlagsBits.ManageGuild],
+      ticket: [PermissionFlagsBits.ManageGuild, PermissionFlagsBits.ManageChannels],
+      application: [PermissionFlagsBits.ManageGuild, PermissionFlagsBits.ManageChannels],
+      permissions: [PermissionFlagsBits.ManageGuild],
+      automod: [PermissionFlagsBits.ManageGuild],
+      welcome: [PermissionFlagsBits.ManageGuild],
+      leave: [PermissionFlagsBits.ManageGuild],
+      autoreply: [PermissionFlagsBits.ManageGuild],
+      trigger: [PermissionFlagsBits.ManageGuild],
+      autorole: [PermissionFlagsBits.ManageGuild],
+      scamguard: [PermissionFlagsBits.ManageGuild],
+      logs: [PermissionFlagsBits.ManageGuild],
+      say: [PermissionFlagsBits.ManageGuild, PermissionFlagsBits.ManageMessages],
+      giveaway: [PermissionFlagsBits.ManageGuild, PermissionFlagsBits.ManageEvents],
+      clear: [PermissionFlagsBits.ManageMessages]
+    };
+    return (requiredByCommand[commandName] || [])
+      .some(permission => permissions.has(permission));
   }
 
   async function replyWithEmbed(interaction, title, description, options = {}) {
@@ -191,10 +222,82 @@
   }
 
   async function hasTicketStaffAccess(interaction) {
-    if (await hasCommandAccess(interaction, 'ticket')) return true;
+    if (interaction.user.id === interaction.guild?.ownerId) return true;
     const settings = await getGuildSettings(interaction.guildId);
     return Boolean(settings.ticket_staff_role_id &&
       interaction.member?.roles?.cache?.has(settings.ticket_staff_role_id));
+  }
+
+  async function ensureTicketStaffRole(guild, existingRole) {
+    const settings = await getGuildSettings(guild.id);
+    let role = existingRole || (settings.ticket_staff_role_id
+      ? guild.roles.cache.get(settings.ticket_staff_role_id)
+      : null) || guild.roles.cache.find(candidate =>
+      candidate.name === 'Hawk Ticket Staff' && !candidate.managed
+    );
+    if (!role) {
+      const botMember = guild.members.me || await guild.members.fetchMe();
+      if (!botMember.permissions.has(PermissionFlagsBits.ManageRoles)) {
+        throw new Error('I need Manage Roles permission to create the Hawk Ticket Staff role.');
+      }
+      role = await guild.roles.create({
+        name: 'Hawk Ticket Staff',
+        color: 0x7564d8,
+        reason: 'Default role for Hawk Bot ticket staff access'
+      });
+    }
+    if (settings.ticket_staff_role_id !== role.id) {
+      await updateGuildSettings(guild.id, { ticket_staff_role_id: role.id });
+    }
+    for (const command of ['ticket', 'application']) {
+      await pool.query(
+        'INSERT INTO command_roles (guild_id, command_name, role_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+        [guild.id, command, role.id]
+      );
+    }
+    return role;
+  }
+
+  async function ensureDefaultGuildRoles(guild) {
+    const botMember = guild.members.me || await guild.members.fetchMe();
+    if (!botMember.permissions.has(PermissionFlagsBits.ManageRoles)) {
+      console.warn(`Default Hawk Bot roles were not created in ${guild.id}; grant the bot Manage Roles and run /ticket setup.`);
+      return;
+    }
+
+    const defaults = [
+      { name: 'Hawk Ticket Staff', setting: 'ticket_staff_role_id', commands: ['ticket', 'application'] },
+      { name: 'Hawk Giveaway Manager', setting: 'giveaway_manager_role_id', commands: ['giveaway'] },
+      { name: 'Hawk Channel Manager', setting: 'channel_manager_role_id', commands: ['clear'] },
+      {
+        name: 'Hawk Bot Manager',
+        setting: 'bot_manager_role_id',
+        commands: ['automod', 'welcome', 'leave', 'autoreply', 'trigger', 'autorole', 'scamguard', 'logs', 'say', 'refresh']
+      }
+    ];
+    const settings = await getGuildSettings(guild.id);
+    for (const [index, item] of defaults.entries()) {
+      let role = settings[item.setting]
+        ? guild.roles.cache.get(settings[item.setting])
+        : null;
+      role ||= guild.roles.cache.find(candidate => candidate.name === item.name && !candidate.managed);
+      if (!role) {
+        role = await guild.roles.create({
+          name: item.name,
+          color: [0x7564d8, 0x40b8a4, 0xd96b72, 0x8e78d2][index],
+          reason: 'Create assignable Hawk Bot feature roles'
+        });
+      }
+      if (settings[item.setting] !== role.id) {
+        await updateGuildSettings(guild.id, { [item.setting]: role.id });
+      }
+      for (const command of item.commands) {
+        await pool.query(
+          'INSERT INTO command_roles (guild_id, command_name, role_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+          [guild.id, command, role.id]
+        );
+      }
+    }
   }
 
   async function botCanAssignRole(guild, role) {
@@ -211,23 +314,23 @@
     );
     const embed = new EmbedBuilder()
       .setColor(0x7564d8)
-      .setAuthor({ name: 'Hawk Client • Support Centre', iconURL: client.user.displayAvatarURL() })
-      .setTitle('How can we help you today?')
+      .setAuthor({ name: 'Hawk Bot • Support Centre', iconURL: client.user.displayAvatarURL() })
+      .setTitle('🎫 How can we help you today?')
       .setDescription([
-        'Our team is here to help. Select the option that best matches your request and a private ticket will be created.',
+        'Our support team is ready to help. Choose the best category below and we’ll open a private ticket for you.',
         '',
         '🎓 **Staff Application** — Apply to join our team',
         '🚩 **Player Report** — Report a player or rule violation',
         '💬 **General Support** — Get help with anything else',
         '🤝 **Partnership** — Share a partnership proposal and community links',
         '🪲 **Bug Report** — Tell us about a technical issue',
-        ...customThemes.map(theme => `• **${theme.label}**`)
+        ...customThemes.map(theme => `${theme.emoji || '🎫'} **${theme.label}** — ${theme.description}`)
       ].join('\n'))
       .addFields({
-        name: 'Before you open a ticket',
-        value: 'Please choose the right category and share clear, accurate details. Our team will respond as soon as possible.'
+        name: '📌 Before opening a ticket',
+        value: 'Choose the right category and include clear, accurate details. Please avoid duplicate tickets; our team will respond as soon as possible.'
       })
-      .setFooter({ text: 'Private support • Please do not open duplicate tickets' })
+      .setFooter({ text: 'Hawk Bot Support • Private, staff-assisted support' })
       .setTimestamp();
     const row = new ActionRowBuilder().addComponents(
       new StringSelectMenuBuilder()
@@ -250,13 +353,19 @@
     await channel.send({ embeds: [embed], components: [row] });
   }
 
-  async function postApplicationPanel(channel) {
+  async function postApplicationPanel(channel, configuration = {}) {
+    const name = configuration.name || 'Staff applications';
+    const description = configuration.description ||
+      'Interested in joining the staff team? Click Apply to start a private application.';
+    const emoji = configuration.emoji || '🎓';
     const embed = new EmbedBuilder()
       .setColor(0x40b8a4)
-      .setTitle('Staff applications')
-      .setDescription('Interested in joining the staff team? Click **Apply** to answer the questions one at a time in a private channel.');
+      .setAuthor({ name: 'Hawk Bot • Team Recruitment', iconURL: client.user.displayAvatarURL() })
+      .setTitle(`${emoji} ${name}`.slice(0, 256))
+      .setDescription(description.slice(0, 4000))
+      .setFooter({ text: 'Hawk Bot • Your application is visible only to you and authorized staff' });
     const row = new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId('application:start').setLabel('Apply').setStyle(ButtonStyle.Success)
+      new ButtonBuilder().setCustomId('application:start').setLabel('Start application').setEmoji('📝').setStyle(ButtonStyle.Success)
     );
     await channel.send({ embeds: [embed], components: [row] });
   }
@@ -279,7 +388,7 @@
       });
     });
     const intro = [
-      `${botName} — COMMAND GUIDE`,
+      `🦅 ${botName} — COMMAND GUIDE`,
       'HOW TO USE',
       'In a server channel, type / and choose a command. Fill in options marked required; options in [brackets] are optional.',
       'Examples: /profile • /invites check • /invites leaderboard',
@@ -294,15 +403,15 @@
     for (const line of commandList) {
       if (page.length + line.length + 1 > 3500) {
         pages.push(page);
-        page = `${botName} — COMMAND GUIDE (CONTINUED)\n`;
+        page = `🦅 ${botName} — COMMAND GUIDE (CONTINUED)\n`;
       }
       page += `${page.endsWith('\n') ? '' : '\n'}${line}`;
     }
-    page += '\n\nRestricted commands are available to the global bot admin, server owner, directly granted members, or members with an authorized role.';
+    page += '\n\nManagement commands are available to members with the relevant Discord permission, or to the server owner/global admin and members with an authorized role or direct grant.';
     pages.push(page);
     return pages.map((description, index) => new EmbedBuilder()
       .setColor(0x7564d8)
-      .setTitle(`${botName} — Guide ${index + 1}/${pages.length}`)
+      .setTitle(`🦅 ${botName} — Guide ${index + 1}/${pages.length}`)
       .setDescription(description)
       .setFooter({ text: 'Use /commands any time to get this guide in your DMs.' }));
   }
@@ -380,7 +489,7 @@
     const { rows } = await pool.query(
       `UPDATE giveaways SET status = 'finished'
       WHERE id = $1 AND status = 'open'
-      RETURNING guild_id, channel_id, prize, winner_count`,
+      RETURNING guild_id, channel_id, prize, winner_count, required_role_id`,
       [giveawayId]
     );
     const giveaway = rows[0];
@@ -402,11 +511,16 @@
       ? `Winner${winners.length > 1 ? 's' : ''}: ${winners.map(id => `<@${id}>`).join(', ')}`
       : 'No valid entries were received.';
     await channel.send({
-      embeds: [createTextEmbed('Giveaway ended', `**Prize:** ${giveaway.prize}\n${result}`, null, 0x40b8a4)]
+      embeds: [createTextEmbed(
+        'Giveaway ended',
+        `**Prize:** ${giveaway.prize}${giveaway.required_role_id ? `\n**Required role:** <@&${giveaway.required_role_id}>` : ''}\n${result}`,
+        null,
+        0x40b8a4
+      )]
     });
   }
 
-  async function createTicket(interaction, kind, questions = [], customLabel) {
+  async function createTicket(interaction, kind, questions = [], customLabel, customEmoji) {
     const { rows: blockedRoles } = await pool.query(
       'SELECT role_id FROM ticket_blocked_roles WHERE guild_id = $1',
       [interaction.guildId]
@@ -426,7 +540,33 @@
     }
     await interaction.deferReply({ ephemeral: true });
     const settings = await getGuildSettings(interaction.guildId);
-    const type = ticketType(kind, customLabel);
+    const type = ticketType(kind, customLabel, customEmoji);
+    const ticketAccessOverwrites = new Map();
+    if (settings.ticket_staff_role_id) {
+      ticketAccessOverwrites.set(settings.ticket_staff_role_id, {
+        id: settings.ticket_staff_role_id,
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory]
+      });
+    }
+    const permissionOverwrites = new Map([
+      [interaction.guild.roles.everyone.id, {
+        id: interaction.guild.roles.everyone.id,
+        deny: [PermissionFlagsBits.ViewChannel]
+      }],
+      [interaction.user.id, {
+        id: interaction.user.id,
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory]
+      }],
+      ...ticketAccessOverwrites,
+      [client.user.id, {
+        id: client.user.id,
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ReadMessageHistory]
+      }]
+    ]);
+    if (permissionOverwrites.size > 100) {
+      await replyWithEmbed(interaction, 'Ticket setup required', 'Discord allows at most 100 channel permission overwrites. Review your configured ticket staff role and server channel permissions.', { ephemeral: true });
+      return;
+    }
     const safeName = interaction.user.username.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 18) || 'member';
     const channelPrefix = kind.replaceAll('_', '-');
     const channel = await interaction.guild.channels.create({
@@ -434,21 +574,7 @@
       topic: `${type.label} ticket for ${interaction.user.tag} (${interaction.user.id})`,
       type: ChannelType.GuildText,
       parent: settings.ticket_category_id || undefined,
-      permissionOverwrites: [
-        { id: interaction.guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-        {
-          id: interaction.user.id,
-          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory]
-        },
-        ...(settings.ticket_staff_role_id ? [{
-          id: settings.ticket_staff_role_id,
-          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory]
-        }] : []),
-        {
-          id: client.user.id,
-          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ReadMessageHistory]
-        }
-      ]
+      permissionOverwrites: [...permissionOverwrites.values()]
     });
 
     await pool.query(
@@ -456,20 +582,43 @@
       [channel.id, interaction.guildId, interaction.user.id, kind, JSON.stringify(questions)]
     );
     const closeRow = createTicketControls();
-    const ticketDetails = [
-      `Hello ${interaction.member.displayName}, your private ${type.label.toLowerCase()} ticket is ready.`,
-      `**Category:** ${type.label}`,
-      '**Status:** Open',
-      questions.length
-        ? 'Please answer the application questions below one at a time.'
-        : ticketOpeningPrompt(kind)
-    ].join('\n\n');
+    const [{ rows: ticketCounts }, { rows: timeoutCounts }] = await Promise.all([
+      pool.query('SELECT COUNT(*) AS count FROM tickets WHERE guild_id = $1 AND opener_id = $2', [interaction.guildId, interaction.user.id]),
+      pool.query("SELECT COUNT(*) AS count FROM moderation_history WHERE guild_id = $1 AND user_id = $2 AND action = 'timeout'", [interaction.guildId, interaction.user.id])
+    ]);
+    const roles = interaction.member.roles.cache
+      .filter(role => role.id !== interaction.guildId)
+      .sort((first, second) => second.position - first.position)
+      .map(role => role.name).slice(0, 8).join(', ') || 'No additional roles';
+    const ticketEmbed = createTextEmbed(
+      `${type.emoji} ${type.label} • Private Ticket`,
+      [
+        `Welcome, ${interaction.member.displayName}. Your private ticket is ready.`,
+        questions.length
+          ? 'Please answer each application question below in order.'
+          : ticketOpeningPrompt(kind)
+      ].join('\n\n'),
+      interaction.member
+    ).addFields(
+      { name: '📂 Category', value: type.label, inline: true },
+      { name: '🟢 Status', value: 'Open', inline: true },
+      { name: '🎫 Tickets opened', value: `${Number(ticketCounts[0]?.count || 0)}`, inline: true },
+      { name: '🔇 Previous timeouts', value: `${Number(timeoutCounts[0]?.count || 0)}`, inline: true },
+      { name: '📅 Joined server', value: interaction.member.joinedAt ? `<t:${Math.floor(interaction.member.joinedTimestamp / 1000)}:D>` : 'Unknown', inline: true },
+      { name: '🗓️ Account created', value: `<t:${Math.floor(interaction.user.createdTimestamp / 1000)}:D>`, inline: true },
+      { name: '🏷️ Roles', value: roles, inline: false }
+    ).setFooter({ text: `Hawk Bot Support • Member ID: ${interaction.user.id}` });
     await replyWithEmbed(interaction, `${type.label} ticket ready`, `Your private ticket is ready: ${channel}`, {
       ephemeral: true
     });
     await channel.send({
-      embeds: [createTextEmbed(`${type.label} • Private Ticket`, ticketDetails, interaction.member)],
-      components: [closeRow]
+      embeds: [ticketEmbed],
+      components: [
+        closeRow,
+        ...(kind === 'staff_application' && questions.length === 0
+          ? [createApplicationSubmitControls()]
+          : [])
+      ]
     });
 
     if (questions.length > 0) {
@@ -481,6 +630,12 @@
       );
       await pool.query('UPDATE tickets SET question_index = 1 WHERE channel_id = $1', [channel.id]);
     }
+    await logModerationAction(
+      interaction.guild,
+      settings,
+      'Ticket opened',
+      `Ticket: <#${channel.id}> (${channel.name})\nCategory: ${type.label}\nOpened by: ${interaction.user.tag} (${interaction.user.id})`
+    );
   }
 
   function createTicketControls(claimedBy) {
@@ -499,6 +654,16 @@
     );
   }
 
+  function createApplicationSubmitControls() {
+    return new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('application:submit')
+        .setLabel('Submit application')
+        .setEmoji('📨')
+        .setStyle(ButtonStyle.Success)
+    );
+  }
+
   function createApplicationReviewControls(channelId, applicantId) {
     return new ActionRowBuilder().addComponents(
       new ButtonBuilder()
@@ -512,7 +677,103 @@
     );
   }
 
-  function ticketType(kind, customLabel) {
+  async function submitManualApplication(interaction) {
+    const { rows } = await pool.query(
+      'SELECT opener_id, kind, status, application_questions, application_answers FROM tickets WHERE channel_id = $1',
+      [interaction.channelId]
+    );
+    const application = rows[0];
+    if (!application || application.kind !== 'staff_application' ||
+        application.status !== 'open' || application.opener_id !== interaction.user.id ||
+        (Array.isArray(application.application_questions) && application.application_questions.length > 0)) {
+      await replyWithEmbed(interaction, 'Application unavailable', 'This application is already submitted or does not belong to you.', { ephemeral: true });
+      return;
+    }
+    const answers = Array.isArray(application.application_answers)
+      ? application.application_answers
+      : [];
+    if (!answers.length) {
+      await replyWithEmbed(interaction, 'Application is empty', 'Write at least one message in this private application before submitting.', { ephemeral: true });
+      return;
+    }
+    const settings = await getGuildSettings(interaction.guildId);
+    if (!settings.application_review_channel_id) {
+      await replyWithEmbed(interaction, 'Review channel not configured', 'Ask the server owner to set an application review channel with `/application setup`.', { ephemeral: true });
+      return;
+    }
+    const reviewChannel = await interaction.guild.channels.fetch(settings.application_review_channel_id);
+    if (!reviewChannel?.isTextBased() || reviewChannel.isDMBased()) {
+      throw new Error(`Configured application review channel ${settings.application_review_channel_id} is unavailable.`);
+    }
+
+    await interaction.deferReply({ ephemeral: true });
+    const answerText = [
+      `Application: ${settings.application_name || 'Staff Application'}`,
+      `Applicant: ${interaction.user.tag} (${interaction.user.id})`,
+      '',
+      ...answers.map((answer, index) =>
+        `Response ${index + 1}:\n${answer.answer || '[no text content]'}`
+      )
+    ].join('\n\n');
+    const answersPdf = new AttachmentBuilder(
+      await createPdfBuffer(answerText),
+      { name: `application-${interaction.channelId}.pdf` }
+    );
+    const answersTextFile = new AttachmentBuilder(
+      Buffer.from(answerText, 'utf8'),
+      { name: `application-${interaction.channelId}.txt` }
+    );
+    const { rows: updated } = await pool.query(
+      `UPDATE tickets SET status = 'pending_review'
+      WHERE channel_id = $1 AND opener_id = $2 AND status = 'open'
+      RETURNING channel_id`,
+      [interaction.channelId, interaction.user.id]
+    );
+    if (!updated.length) {
+      await replyWithEmbed(interaction, 'Application unavailable', 'This application was already submitted.', { ephemeral: true });
+      return;
+    }
+    let reviewMessage;
+    try {
+      reviewMessage = await reviewChannel.send({
+        content: `<@${interaction.user.id}> (**${interaction.user.username}**) submitted an application.`,
+        allowedMentions: { users: [interaction.user.id] },
+        embeds: [createTextEmbed(
+          `${settings.application_emoji || '🎓'} Application awaiting review`,
+          `**Form:** ${settings.application_name || 'Staff Application'}\n**Applicant:** ${interaction.user.username} (<@${interaction.user.id}>)\nApplication details are attached. Answers will be removed after the staff decision.`,
+          null,
+          0x40b8a4
+        )],
+        files: [answersPdf, answersTextFile],
+        components: [createApplicationReviewControls(interaction.channelId, interaction.user.id)]
+      });
+    } catch (error) {
+      await pool.query(
+        "UPDATE tickets SET status = 'open' WHERE channel_id = $1 AND status = 'pending_review'",
+        [interaction.channelId]
+      );
+      throw error;
+    }
+    await interaction.message.edit({ components: [] });
+    await replyWithEmbed(interaction, 'Application submitted', `Your application was sent to ${reviewChannel} for staff review. Your answers will be deleted after the decision.`, { ephemeral: true });
+    await sendStyledMemberMessage(
+      interaction.channel,
+      interaction.member,
+      'APPLICATION SUBMITTED',
+      'Your application is now with the team. This private channel will close shortly.'
+    );
+    await logModerationAction(
+      interaction.guild,
+      settings,
+      'Application submitted',
+      `Applicant: <@${interaction.user.id}>\nForm: ${settings.application_name || 'Staff Application'}\nReview message: ${reviewMessage.url}`
+    );
+    setTimeout(() => interaction.channel.delete('Application submitted for review').catch(error => {
+      console.error(`Unable to close submitted application ${interaction.channelId}:`, error);
+    }), 5000);
+  }
+
+  function ticketType(kind, customLabel, customEmoji) {
     const types = {
       staff_application: { emoji: '🎓', label: 'Staff Application' },
       player_report: { emoji: '🚩', label: 'Player Report' },
@@ -520,7 +781,10 @@
       partnership: { emoji: '🤝', label: 'Partnership' },
       bug_report: { emoji: '🪲', label: 'Bug Report' }
     };
-    return types[kind] || { emoji: '🎫', label: customLabel || 'Support' };
+    if (kind === 'staff_application' && customLabel) {
+      return { emoji: customEmoji || types.staff_application.emoji, label: customLabel };
+    }
+    return types[kind] || { emoji: customEmoji || '🎫', label: customLabel || 'Support' };
   }
 
   function ticketOpeningPrompt(kind) {
@@ -533,6 +797,9 @@
     if (kind === 'partnership') {
       return 'Please share your community name, a short partnership proposal, and the relevant invite or website links. Links are allowed in this ticket.';
     }
+    if (kind === 'staff_application') {
+      return 'Write your application here, add any relevant details or attachments, then select **Submit application** when you are ready. Your answers are kept private until the staff decision.';
+    }
     return 'Please describe what you need help with. Share any relevant details so our team can assist you quickly.';
   }
 
@@ -540,7 +807,7 @@
     const content = applyTemplate(message, member, member.guild)
       .replaceAll(`<@${member.id}>`, `**${member.displayName}**`)
       .replaceAll(`<@!${member.id}>`, `**${member.displayName}**`);
-    const heading = title === 'welcome' ? 'Welcome to the server' : 'Goodbye for now';
+    const heading = title === 'welcome' ? '🦅 Welcome to the server' : '👋 Goodbye for now';
     const description = [content, bannerText].filter(Boolean).join('\n\n');
     await channel.send({ embeds: [createTextEmbed(heading, description, member, 0x40b8a4)] });
   }
@@ -552,23 +819,158 @@
     });
   }
 
-  async function sendModerationLog(guild, settings, title, description) {
+  async function sendModerationLog(guild, settings, title, description, components = []) {
     if (!settings.moderation_log_channel_id) return;
     const channel = await guild.channels.fetch(settings.moderation_log_channel_id);
     if (!channel?.isTextBased() || channel.isDMBased()) {
       throw new Error(`Configured moderation log channel ${settings.moderation_log_channel_id} is unavailable.`);
     }
     await channel.send({
-      embeds: [createTextEmbed(title, description, null, 0xd96b72)]
+      embeds: [createTextEmbed(title, description, null, 0xd96b72)],
+      ...(components.length ? { components } : {})
     });
   }
 
-  async function logModerationAction(guild, settings, title, description) {
+  async function logModerationAction(guild, settings, title, description, components = []) {
     try {
-      await sendModerationLog(guild, settings, title, description);
+      await sendModerationLog(guild, settings, title, description, components);
     } catch (error) {
       console.error(`Unable to write moderation log "${title}":`, error);
     }
+  }
+
+  async function recordModerationHistory(guildId, userId, actorId, action, reason) {
+    await pool.query(
+      'INSERT INTO moderation_history (id, guild_id, user_id, actor_id, action, reason) VALUES ($1, $2, $3, $4, $5, $6)',
+      [randomUUID(), guildId, userId, actorId, action, reason || null]
+    );
+  }
+
+  function createRoleHoldControls(holdId) {
+    return new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`guard:restore:${holdId}`)
+        .setLabel('Restore roles')
+        .setEmoji('♻️')
+        .setStyle(ButtonStyle.Success),
+      new ButtonBuilder()
+        .setCustomId(`guard:keep:${holdId}`)
+        .setLabel('Keep roles removed')
+        .setEmoji('🛡️')
+        .setStyle(ButtonStyle.Secondary)
+    );
+  }
+
+  async function getAuditActor(guild, eventType, targetId) {
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    const auditLogs = await guild.fetchAuditLogs({ type: eventType, limit: 6 });
+    const entry = auditLogs.entries.find(item =>
+      item.target?.id === targetId &&
+      Date.now() - item.createdTimestamp < 20_000
+    );
+    return entry || null;
+  }
+
+  async function applyModeratorRoleHold(guild, actorId, actionCount) {
+    if (actorId === guild.ownerId || actorId === client.user.id) return;
+    const { rows: existingHolds } = await pool.query(
+      "SELECT id FROM moderation_role_holds WHERE guild_id = $1 AND actor_id = $2 AND status IN ('pending', 'active')",
+      [guild.id, actorId]
+    );
+    if (existingHolds.length) return;
+
+    const settings = await getGuildSettings(guild.id);
+    if (!settings.moderation_log_channel_id) {
+      console.warn(`Destructive-action guard reached its threshold in ${guild.id}, but no moderation log channel is configured.`);
+      return;
+    }
+    const logChannel = await guild.channels.fetch(settings.moderation_log_channel_id);
+    if (!logChannel?.isTextBased() || logChannel.isDMBased()) {
+      throw new Error(`Configured moderation log channel ${settings.moderation_log_channel_id} is unavailable.`);
+    }
+
+    const member = await guild.members.fetch(actorId);
+    const botMember = guild.members.me || await guild.members.fetchMe();
+    const roleIds = member.roles.cache
+      .filter(role => role.id !== guild.id && !role.managed && role.position < botMember.roles.highest.position)
+      .map(role => role.id);
+    if (!roleIds.length) {
+      await logModerationAction(
+        guild,
+        settings,
+        'Destructive-action guard',
+        `Threshold reached for <@${actorId}> (${actionCount} actions in 10 minutes), but no removable roles were below the bot’s highest role.`
+      );
+      return;
+    }
+
+    const holdId = randomUUID();
+    await pool.query(
+      'INSERT INTO moderation_role_holds (id, guild_id, actor_id, role_ids, status) VALUES ($1, $2, $3, $4, $5)',
+      [holdId, guild.id, actorId, JSON.stringify(roleIds), 'pending']
+    );
+    try {
+      await member.roles.remove(roleIds, 'Temporary safety hold after repeated destructive actions');
+      await pool.query("UPDATE moderation_role_holds SET status = 'active' WHERE id = $1", [holdId]);
+      await sendModerationLog(
+        guild,
+        settings,
+        '⚠️ Temporary staff-role hold',
+        `Member: <@${actorId}>\n${actionCount} destructive actions were recorded within 10 minutes.\nManageable roles have been removed temporarily. Only the server owner can restore them or keep them removed.`,
+        [createRoleHoldControls(holdId)]
+      );
+    } catch (error) {
+      try {
+        await member.roles.add(roleIds, 'Restore roles because the moderation hold could not be completed');
+        await pool.query("UPDATE moderation_role_holds SET status = 'failed' WHERE id = $1", [holdId]);
+      } catch (restoreError) {
+        console.error(`Unable to roll back role hold ${holdId} after an error:`, restoreError);
+      }
+      throw error;
+    }
+  }
+
+  async function holdModeratorRoles(guild, actorId, actionCount) {
+    const key = `${guild.id}:${actorId}`;
+    const previous = moderationHoldQueues.get(key) || Promise.resolve();
+    const current = previous.catch(() => {}).then(() =>
+      applyModeratorRoleHold(guild, actorId, actionCount)
+    );
+    moderationHoldQueues.set(key, current);
+    try {
+      await current;
+    } finally {
+      if (moderationHoldQueues.get(key) === current) moderationHoldQueues.delete(key);
+    }
+  }
+
+  async function processDestructiveAction(guild, eventType, targetId, actionType) {
+    const entry = await getAuditActor(guild, eventType, targetId);
+    const actorId = entry?.executor?.id;
+    if (!actorId || actorId === client.user.id) return;
+    const settings = await getGuildSettings(guild.id);
+    const targetLabel = entry.target?.tag || entry.target?.name || targetId;
+    const { rows: actionRows } = await pool.query(
+      'INSERT INTO moderation_guard_events (id, guild_id, actor_id, action_type, target_id) VALUES ($1, $2, $3, $4, $5) RETURNING created_at',
+      [randomUUID(), guild.id, actorId, actionType, targetId]
+    );
+    if (actionType === 'ban') {
+      await recordModerationHistory(guild.id, targetId, actorId, 'ban', entry.reason || 'Member banned');
+    }
+    const { rows: recentActions } = await pool.query(
+      'SELECT created_at FROM moderation_guard_events WHERE guild_id = $1 AND actor_id = $2 ORDER BY created_at DESC LIMIT 10',
+      [guild.id, actorId]
+    );
+    const actionCount = countRecentDestructiveActions(
+      recentActions.map(row => row.created_at || actionRows[0]?.created_at)
+    );
+    await logModerationAction(
+      guild,
+      settings,
+      `${actionType === 'ban' ? 'Member ban' : actionType === 'channel_delete' ? 'Channel deletion' : 'Role deletion'} detected`,
+      `Actor: <@${actorId}> (${actorId})\nTarget: ${targetLabel} (${targetId})\nReason: ${entry.reason || 'No reason provided'}\nDestructive actions in the last 10 minutes: **${actionCount}**`
+    );
+    if (actionCount >= 2) await holdModeratorRoles(guild, actorId, actionCount);
   }
 
   async function saveTicketTranscript(channel, guildId, openerId, kind) {
@@ -652,9 +1054,9 @@
     const subcommand = interaction.options.getSubcommand();
 
     if (commandName === 'permissions') {
-      if (interaction.user.id !== interaction.guild.ownerId &&
-          !isGlobalCommandAdmin(interaction.user.id)) {
-        await replyWithEmbed(interaction, 'Owner only', 'Only this server owner or the configured global command admin can grant or revoke command access.', { ephemeral: true });
+      if (!hasDiscordCommandPermission(interaction, 'permissions') &&
+          !(await hasCommandAccess(interaction, 'permissions'))) {
+        await replyWithEmbed(interaction, 'Access denied', 'Manage Server, a server-owner/global-admin account, or an authorized permissions role is required.', { ephemeral: true });
         return;
       }
       const command = interaction.options.getString('command');
@@ -704,6 +1106,7 @@
           return;
         }
         await postTicketPanel(channel, interaction.guildId);
+        await updateGuildSettings(interaction.guildId, { ticket_panel_channel_id: channel.id });
         await replyWithEmbed(interaction, 'Ticket panel posted', `The public ticket panel is now available in ${channel}.`, { ephemeral: true });
       } else if (subcommand === 'theme-add') {
         const label = interaction.options.getString('name').trim();
@@ -760,17 +1163,18 @@
           );
           await replyWithEmbed(interaction, result.rowCount ? 'Ticket access restored' : 'Role was not blocked', result.rowCount ? `${role} can open tickets again.` : `${role} was not blocked from opening tickets.`, { ephemeral: true });
         }
-      } else {
+      } else if (subcommand === 'settings' || subcommand === 'setup') {
         const category = interaction.options.getChannel('category');
-        const staffRole = interaction.options.getRole('staff_role');
+        let staffRole = interaction.options.getRole('staff_role');
         const transcriptChannel = interaction.options.getChannel('transcript_channel');
         const reviewChannel = interaction.options.getChannel('review_channel');
+        const panelChannel = interaction.options.getChannel('panel_channel');
         const applicationStaffRole = interaction.options.getRole('staff_role_to_apply');
         const updates = {};
-        if ([transcriptChannel, reviewChannel].some(channel =>
+        if ([transcriptChannel, reviewChannel, panelChannel].some(channel =>
           channel && (!channel.isTextBased() || channel.isDMBased())
         )) {
-          await replyWithEmbed(interaction, 'Invalid channel', 'Transcript and application review destinations must be server text channels.', { ephemeral: true });
+          await replyWithEmbed(interaction, 'Invalid channel', 'Transcript, application review, and ticket panel destinations must be server text channels.', { ephemeral: true });
           return;
         }
         if (applicationStaffRole && !(await botCanAssignRole(interaction.guild, applicationStaffRole))) {
@@ -784,29 +1188,65 @@
           }
           updates.ticket_category_id = category.id;
         }
+        if (subcommand === 'setup' && !staffRole) {
+          staffRole = await ensureTicketStaffRole(interaction.guild, null);
+        }
         if (staffRole) updates.ticket_staff_role_id = staffRole.id;
         if (transcriptChannel) updates.transcript_channel_id = transcriptChannel.id;
         if (reviewChannel) updates.application_review_channel_id = reviewChannel.id;
+        if (panelChannel) updates.ticket_panel_channel_id = panelChannel.id;
         if (applicationStaffRole) updates.application_staff_role_id = applicationStaffRole.id;
         if (Object.keys(updates).length === 0) {
-          await replyWithEmbed(interaction, 'Missing settings', 'Choose at least one ticket category, staff role, transcript channel, review channel, or application role.', { ephemeral: true });
+          await replyWithEmbed(interaction, 'Missing settings', 'Choose at least one ticket category, staff role, transcript channel, review channel, panel channel, or application role.', { ephemeral: true });
           return;
         }
         await updateGuildSettings(interaction.guildId, updates);
-        await replyWithEmbed(interaction, 'Ticket settings saved', 'Your selected ticket category, staff access, transcript, and application review settings have been updated.', { ephemeral: true });
+        if (staffRole) {
+          for (const command of ['ticket', 'application']) {
+            await pool.query(
+              'INSERT INTO command_roles (guild_id, command_name, role_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+              [interaction.guildId, command, staffRole.id]
+            );
+          }
+        }
+        if (panelChannel) await postTicketPanel(panelChannel, interaction.guildId);
+        const panelStatus = panelChannel
+          ? `\nTicket panel published in ${panelChannel}.`
+          : '';
+        const staffStatus = staffRole
+          ? `\nTicket staff role: ${staffRole}. The server owner can assign this role to staff members.`
+          : '';
+        await replyWithEmbed(
+          interaction,
+          subcommand === 'setup' ? 'Ticket setup saved' : 'Ticket settings saved',
+          `Ticket category, staff access, and selected archive/review settings have been updated.${staffStatus}${panelStatus}`,
+          { ephemeral: true }
+        );
       }
       return;
     }
 
     if (commandName === 'application') {
+      if (!(await hasTicketStaffAccess(interaction))) {
+        await replyWithEmbed(interaction, 'Ticket staff only', 'Only the configured Hawk Ticket Staff role or the server owner can configure applications.', { ephemeral: true });
+        return;
+      }
       const channel = interaction.options.getChannel('channel');
-      const questions = interaction.options.getString('questions').split(/\r?\n/).map(question => question.trim()).filter(Boolean);
+      const name = interaction.options.getString('name').trim();
+      const description = interaction.options.getString('description').trim();
+      const emoji = interaction.options.getString('emoji').trim();
+      const questionsEnabled = interaction.options.getBoolean('questions_enabled');
+      const questions = questionsEnabled
+        ? (interaction.options.getString('questions') || '').split(/\r?\n/).map(question => question.trim()).filter(Boolean)
+        : [];
       const reviewChannel = interaction.options.getChannel('review_channel');
       const staffRole = interaction.options.getRole('staff_role');
       if (!channel.isTextBased() || channel.isDMBased() ||
           !reviewChannel || !reviewChannel.isTextBased() || reviewChannel.isDMBased() ||
-          questions.length === 0 || questions.length > 20) {
-        await replyWithEmbed(interaction, 'Invalid application setup', 'Choose a panel channel, a review text channel, and provide between 1 and 20 questions, one per line.', { ephemeral: true });
+          !name || !description || !emoji ||
+          (questionsEnabled && (questions.length === 0 || questions.length > 20)) ||
+          (!questionsEnabled && questions.length > 0)) {
+        await replyWithEmbed(interaction, 'Invalid application setup', 'Choose panel and review text channels, a form name, description and emoji. If questions are enabled, add 1–20 questions, one per line.', { ephemeral: true });
         return;
       }
       if (staffRole && !(await botCanAssignRole(interaction.guild, staffRole))) {
@@ -815,12 +1255,21 @@
       }
       await updateGuildSettings(interaction.guildId, {
         application_channel_id: channel.id,
+        application_name: name,
+        application_description: description,
+        application_emoji: emoji,
+        application_questions_enabled: questionsEnabled,
         application_questions: JSON.stringify(questions),
         ...(reviewChannel ? { application_review_channel_id: reviewChannel.id } : {}),
         ...(staffRole ? { application_staff_role_id: staffRole.id } : {})
       });
-      await postApplicationPanel(channel);
-      await replyWithEmbed(interaction, 'Application panel posted', `The panel is live in ${channel} with ${questions.length} questions.`, { ephemeral: true });
+      await postApplicationPanel(channel, { name, description, emoji, questionsEnabled, questions });
+      await replyWithEmbed(
+        interaction,
+        'Application panel published',
+        `${emoji} **${name}** is live in ${channel}. Applications go to ${reviewChannel}; ${questionsEnabled ? `${questions.length} custom questions are enabled` : 'applicants can write a free-form application'}. Pending application answers are removed after the decision.`,
+        { ephemeral: true }
+      );
       return;
     }
 
@@ -990,23 +1439,26 @@
       }
       if (kind === 'staff_application') {
         const settings = await getGuildSettings(interaction.guildId);
-        const questions = settings.application_questions || [];
-        if (questions.length === 0) {
+        const questions = settings.application_questions_enabled
+          ? settings.application_questions || []
+          : [];
+        if (!settings.application_channel_id ||
+            (settings.application_questions_enabled && questions.length === 0)) {
           await interaction.reply({
-            embeds: [createTextEmbed('Applications are closed', 'Staff applications are not open yet. Please contact a server administrator.', interaction.member)],
+            embeds: [createTextEmbed('Applications are closed', 'Staff applications are not configured yet. Please contact a server administrator.', interaction.member)],
             ephemeral: true
           });
           return;
         }
-        await createTicket(interaction, kind, questions);
+        await createTicket(interaction, kind, questions, settings.application_name, settings.application_emoji);
         return;
       }
       const { rows: themes } = await pool.query(
-        'SELECT label, questions FROM ticket_themes WHERE guild_id = $1 AND theme_key = $2',
+        'SELECT label, questions, emoji FROM ticket_themes WHERE guild_id = $1 AND theme_key = $2',
         [interaction.guildId, kind]
       );
       if (themes.length) {
-        await createTicket(interaction, kind, themes[0].questions || [], themes[0].label);
+        await createTicket(interaction, kind, themes[0].questions || [], themes[0].label, themes[0].emoji);
         return;
       }
       await replyWithEmbed(interaction, 'Ticket category unavailable', 'Please select one of the available ticket categories.', { ephemeral: true });
@@ -1017,11 +1469,22 @@
       if (interaction.customId.startsWith('giveaway:enter:')) {
         const giveawayId = interaction.customId.split(':')[2];
         const { rows: giveaways } = await pool.query(
-          'SELECT id FROM giveaways WHERE id = $1 AND guild_id = $2 AND status = $3',
+          'SELECT id, required_role_id FROM giveaways WHERE id = $1 AND guild_id = $2 AND status = $3',
           [giveawayId, interaction.guildId, 'open']
         );
         if (!giveaways.length) {
           await replyWithEmbed(interaction, 'Giveaway ended', 'This giveaway is no longer accepting entries.', { ephemeral: true });
+          return;
+        }
+        const requiredRoleId = giveaways[0].required_role_id;
+        if (requiredRoleId &&
+            !interaction.member?.roles?.cache?.has(requiredRoleId)) {
+          await replyWithEmbed(
+            interaction,
+            'Role required',
+            `You need <@&${requiredRoleId}> to enter this giveaway.`,
+            { ephemeral: true }
+          );
           return;
         }
         const { rows: entry } = await pool.query(
@@ -1035,6 +1498,10 @@
           entry.length ? 'You are entered in this giveaway. Good luck!' : 'You already have an entry in this giveaway.',
           { ephemeral: true }
         );
+        return;
+      }
+      if (interaction.customId === 'application:submit') {
+        await submitManualApplication(interaction);
         return;
       }
       if (interaction.customId.startsWith('clear:cancel:')) {
@@ -1056,7 +1523,8 @@
           await replyWithEmbed(interaction, 'Confirmation owner only', 'Only the person who started this cleanup can confirm it.', { ephemeral: true });
           return;
         }
-        if (!(await hasCommandAccess(interaction, 'clear'))) {
+        if (!(await hasCommandAccess(interaction, 'clear')) &&
+            !hasDiscordCommandPermission(interaction, 'clear')) {
           await replyWithEmbed(interaction, 'Access revoked', 'You no longer have permission to clear this channel.', { ephemeral: true });
           return;
         }
@@ -1098,7 +1566,7 @@
       }
       if (interaction.customId.startsWith('application:review:')) {
         if (!(await hasTicketStaffAccess(interaction))) {
-          await replyWithEmbed(interaction, 'Staff only', 'Only ticket-authorized staff can review applications.', { ephemeral: true });
+          await replyWithEmbed(interaction, 'Staff only', 'Only the configured Hawk Ticket Staff role or the server owner can review applications.', { ephemeral: true });
           return;
         }
         const [, , action, channelId, applicantId] = interaction.customId.split(':');
@@ -1173,14 +1641,61 @@
             null,
             status === 'accepted' ? 0x40b8a4 : 0xd96b72
           )],
-          attachments: [...interaction.message.attachments.keys()].map(id => ({ id })),
+          attachments: [],
           components: []
         });
+        await pool.query('DELETE FROM tickets WHERE channel_id = $1 AND guild_id = $2', [channelId, interaction.guildId]);
         const roleResult = roleGranted ? ' The configured staff role was assigned.' : '';
         const notificationResult = applicantNotified
           ? ' The applicant was notified by DM.'
           : ` The DM could not be delivered${applicantNotificationError ? `: ${applicantNotificationError.message}` : '.'}`;
         await replyWithEmbed(interaction, `Application ${status}`, `Review completed.${roleResult}${notificationResult}`, { ephemeral: true });
+        return;
+      }
+      if (interaction.customId.startsWith('guard:')) {
+        if (interaction.user.id !== interaction.guild.ownerId) {
+          await replyWithEmbed(interaction, 'Server owner only', 'Only the server owner can restore or keep roles removed by the safety hold.', { ephemeral: true });
+          return;
+        }
+        const [, action, holdId] = interaction.customId.split(':');
+        const { rows } = await pool.query(
+          "SELECT actor_id, role_ids, status FROM moderation_role_holds WHERE id = $1 AND guild_id = $2",
+          [holdId, interaction.guildId]
+        );
+        const hold = rows[0];
+        if (!hold || hold.status !== 'active') {
+          await replyWithEmbed(interaction, 'Hold unavailable', 'This role hold has already been resolved or is no longer active.', { ephemeral: true });
+          return;
+        }
+        if (action === 'keep') {
+          await pool.query("UPDATE moderation_role_holds SET status = 'kept' WHERE id = $1", [holdId]);
+          await interaction.message.edit({ components: [] });
+          await replyWithEmbed(interaction, 'Roles remain removed', 'The safety hold is confirmed. The removed roles will not be restored.', { ephemeral: true });
+          return;
+        }
+        if (action !== 'restore') {
+          await replyWithEmbed(interaction, 'Invalid action', 'This role-hold action is not valid.', { ephemeral: true });
+          return;
+        }
+        const member = await interaction.guild.members.fetch(hold.actor_id);
+        const roleIds = Array.isArray(hold.role_ids) ? hold.role_ids : JSON.parse(hold.role_ids || '[]');
+        const botMember = interaction.guild.members.me || await interaction.guild.members.fetchMe();
+        const restorableRoleIds = roleIds.filter(roleId => {
+          const role = interaction.guild.roles.cache.get(roleId);
+          return role && !role.managed && role.position < botMember.roles.highest.position &&
+            !member.roles.cache.has(roleId);
+        });
+        if (restorableRoleIds.length) {
+          await member.roles.add(restorableRoleIds, `Restored by server owner ${interaction.user.tag}`);
+        }
+        await pool.query("UPDATE moderation_role_holds SET status = 'restored' WHERE id = $1", [holdId]);
+        await interaction.message.edit({ components: [] });
+        await replyWithEmbed(
+          interaction,
+          'Roles restored',
+          `${restorableRoleIds.length} role${restorableRoleIds.length === 1 ? '' : 's'} restored to <@${hold.actor_id}>. Roles no longer available or above the bot’s hierarchy were skipped.`,
+          { ephemeral: true }
+        );
         return;
       }
       if (interaction.customId.startsWith('ticket:create:')) {
@@ -1190,17 +1705,20 @@
       }
       if (interaction.customId === 'application:start') {
         const settings = await getGuildSettings(interaction.guildId);
-        const questions = settings.application_questions || [];
-        if (!questions.length) {
+        const questions = settings.application_questions_enabled
+          ? settings.application_questions || []
+          : [];
+        if (!settings.application_channel_id ||
+            (settings.application_questions_enabled && !questions.length)) {
           await replyWithEmbed(interaction, 'Applications are closed', 'The staff application form is not configured yet.', { ephemeral: true });
           return;
         }
-        await createTicket(interaction, 'staff_application', questions);
+        await createTicket(interaction, 'staff_application', questions, settings.application_name, settings.application_emoji);
         return;
       }
       if (interaction.customId === 'ticket:claim') {
         if (!(await hasTicketStaffAccess(interaction))) {
-          await replyWithEmbed(interaction, 'Staff only', 'Only ticket-authorized staff can claim this ticket.', { ephemeral: true });
+          await replyWithEmbed(interaction, 'Staff only', 'Only the configured Hawk Ticket Staff role or the server owner can claim this ticket.', { ephemeral: true });
           return;
         }
         const { rows } = await pool.query(
@@ -1232,7 +1750,7 @@
           return;
         }
         if (!(await hasTicketStaffAccess(interaction))) {
-          await replyWithEmbed(interaction, 'Staff only', 'Only the global bot admin, server owner, or ticket-authorized staff can delete this ticket.', { ephemeral: true });
+          await replyWithEmbed(interaction, 'Staff only', 'Only the configured Hawk Ticket Staff role or the server owner can close this ticket.', { ephemeral: true });
           return;
         }
         const transcriptSaved = await saveTicketTranscript(
@@ -1242,6 +1760,13 @@
           ticket.kind
         );
         await pool.query("UPDATE tickets SET status = 'closed' WHERE channel_id = $1", [interaction.channelId]);
+        const settings = await getGuildSettings(interaction.guildId);
+        await logModerationAction(
+          interaction.guild,
+          settings,
+          'Ticket closed',
+          `Ticket: <#${interaction.channelId}> (${interaction.channel.name})\nCategory: ${ticketType(ticket.kind).label}\nOpened by: <@${ticket.opener_id}>\nClosed by: ${interaction.user.tag} (${interaction.user.id})\nTranscript saved: ${transcriptSaved ? 'Yes' : 'No'}`
+        );
         await replyWithEmbed(
           interaction,
           'Ticket closed',
@@ -1487,6 +2012,13 @@
         const nickname = interaction.options.getString('nickname')?.trim() || null;
         await target.setNickname(nickname, reason);
       }
+      await recordModerationHistory(
+        interaction.guildId,
+        user.id,
+        interaction.user.id,
+        commandName,
+        reason
+      );
       const settings = await getGuildSettings(interaction.guildId);
       await logModerationAction(
         interaction.guild,
@@ -1536,16 +2068,17 @@
       const endsAt = new Date(Date.now() + duration * 60 * 1000);
       const prize = interaction.options.getString('prize').trim();
       const winnerCount = interaction.options.getInteger('winners') || 1;
+      const requiredRole = interaction.options.getRole('required_role');
       await pool.query(
-        'INSERT INTO giveaways (id, guild_id, channel_id, host_id, prize, winner_count, ends_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-        [giveawayId, interaction.guildId, channel.id, interaction.user.id, prize, winnerCount, endsAt]
+        'INSERT INTO giveaways (id, guild_id, channel_id, host_id, prize, winner_count, required_role_id, ends_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+        [giveawayId, interaction.guildId, channel.id, interaction.user.id, prize, winnerCount, requiredRole?.id || null, endsAt]
       );
       let giveawayMessage;
       try {
         giveawayMessage = await channel.send({
           embeds: [createTextEmbed(
             '🎉 Giveaway',
-            `**Prize:** ${prize}\n**Winners:** ${winnerCount}\n**Ends:** <t:${Math.floor(endsAt.getTime() / 1000)}:R>\nHosted by ${interaction.user}`,
+            `**Prize:** ${prize}\n**Winners:** ${winnerCount}${requiredRole ? `\n**Required role:** ${requiredRole}` : ''}\n**Ends:** <t:${Math.floor(endsAt.getTime() / 1000)}:R>\nHosted by ${interaction.user}`,
             null,
             0x40b8a4
           )],
@@ -1757,6 +2290,13 @@
               .then(warning => setTimeout(() => warning.delete().catch(() => {}), 10000));
           } else {
             await member.timeout(5 * 60 * 1000, 'Automatic moderation: three abuse/filter violations');
+            await recordModerationHistory(
+              message.guild.id,
+              message.author.id,
+              client.user.id,
+              'timeout',
+              'Automatic moderation: three abuse/filter violations'
+            );
             await pool.query('UPDATE moderation_strikes SET strikes = 0 WHERE guild_id = $1 AND user_id = $2', [message.guild.id, message.author.id]);
             await sendStyledMemberMessage(
               message.channel,
@@ -1811,6 +2351,22 @@
       );
       const application = applications[0];
       if (application && application.opener_id === message.author.id &&
+          application.kind === 'staff_application' &&
+          Array.isArray(application.application_questions) &&
+          application.application_questions.length === 0) {
+        const answerText = [
+          message.content.trim(),
+          ...[...message.attachments.values()].map(attachment => attachment.url)
+        ].filter(Boolean).join('\n') || '[no text content]';
+        const answers = Array.isArray(application.application_answers)
+          ? [...application.application_answers]
+          : [];
+        answers.push({ answer: answerText, createdAt: message.createdAt.toISOString() });
+        await pool.query(
+          "UPDATE tickets SET application_answers = $2 WHERE channel_id = $1 AND status = 'open' AND kind = 'staff_application'",
+          [message.channelId, JSON.stringify(answers)]
+        );
+      } else if (application && application.opener_id === message.author.id &&
           Array.isArray(application.application_questions) && application.application_questions.length > 0) {
         const questions = application.application_questions;
         const answers = Array.isArray(application.application_answers)
@@ -1841,35 +2397,26 @@
           );
         } else {
           const settings = await getGuildSettings(message.guild.id);
-          const transcriptSaved = await saveTicketTranscript(
-            message.channel,
-            message.guild.id,
-            application.opener_id,
-            applications[0].kind
-          );
           if (!settings.application_review_channel_id) {
-            const { rows: submitted } = await pool.query(
-              `UPDATE tickets SET question_index = $2, application_answers = $3, status = 'pending_review'
-              WHERE channel_id = $1 AND status = 'open' AND question_index = $4
-              RETURNING channel_id`,
-              [message.channelId, questions.length, JSON.stringify(answers), application.question_index]
-            );
-            if (!submitted.length) return;
-            await message.channel.permissionOverwrites.edit(application.opener_id, {
-              SendMessages: false
-            }, 'Application completed without a configured review channel');
             await sendStyledMemberMessage(
               message.channel,
               member,
-              'APPLICATION COMPLETE',
-              `Your answers are saved${transcriptSaved ? ' and a transcript was sent to the configured archive channel' : ''}. A review channel is not set, so staff cannot accept or reject this application yet. Ask an admin to configure one with /ticket settings.`,
-              [createTicketControls()]
+              'APPLICATION NOT SUBMITTED',
+              'The application review channel is not configured, so your application was not submitted. Ask an administrator to fix `/application setup`, then resend your last answer here.'
             );
+            return;
+          }
+          const reviewChannel = await message.guild.channels.fetch(settings.application_review_channel_id);
+          if (!reviewChannel?.isTextBased() || reviewChannel.isDMBased()) {
+            await sendStyledMemberMessage(
+              message.channel,
+              member,
+              'APPLICATION NOT SUBMITTED',
+              'The configured application review channel is unavailable, so your application was not submitted. Ask an administrator to fix `/application setup`, then resend your last answer here.'
+            );
+            console.error(`Application ${message.channelId} could not be submitted because review channel ${settings.application_review_channel_id} is unavailable.`);
+            return;
           } else {
-            const reviewChannel = await message.guild.channels.fetch(settings.application_review_channel_id);
-            if (!reviewChannel?.isTextBased() || reviewChannel.isDMBased()) {
-              throw new Error(`Configured application review channel ${settings.application_review_channel_id} is unavailable.`);
-            }
             await message.channel.permissionOverwrites.edit(application.opener_id, {
               SendMessages: false
             }, 'Application submitted for review');
@@ -1898,8 +2445,8 @@
                 content: `<@${application.opener_id}> (**${message.author.username}**) submitted a staff application.`,
                 allowedMentions: { users: [application.opener_id] },
                 embeds: [createTextEmbed(
-                  'Application ready for review',
-                  `Applicant: **${message.author.username}** (<@${application.opener_id}>)\nQuestion-and-answer PDF attached. ${transcriptSaved ? `Full ticket transcript: <#${settings.transcript_channel_id}>.` : 'No transcript archive channel is configured.'}`,
+                  `${settings.application_emoji || '🎓'} Application ready for review`,
+                  `Form: **${settings.application_name || 'Staff Application'}**\nApplicant: **${message.author.username}** (<@${application.opener_id}>)\nQuestion-and-answer files are attached temporarily and will be removed after the decision.`,
                   null,
                   0x40b8a4
                 )],
@@ -1985,9 +2532,42 @@
     }
   });
 
+  client.on('channelDelete', channel => {
+    if (!channel.guild) return;
+    processDestructiveAction(
+      channel.guild,
+      AuditLogEvent.ChannelDelete,
+      channel.id,
+      'channel_delete'
+    ).catch(error => console.error(`Unable to process channel deletion ${channel.id}:`, error));
+  });
+
+  client.on('roleDelete', role => {
+    processDestructiveAction(
+      role.guild,
+      AuditLogEvent.RoleDelete,
+      role.id,
+      'role_delete'
+    ).catch(error => console.error(`Unable to process role deletion ${role.id}:`, error));
+  });
+
+  client.on('guildBanAdd', ban => {
+    processDestructiveAction(
+      ban.guild,
+      AuditLogEvent.MemberBanAdd,
+      ban.user.id,
+      'ban'
+    ).catch(error => console.error(`Unable to process ban of ${ban.user.id}:`, error));
+  });
+
   client.on('guildCreate', async guild => {
     const inviteInitializationPromise = initializeInviteSnapshot(guild);
     inviteInitialization.set(guild.id, inviteInitializationPromise);
+    try {
+      await ensureDefaultGuildRoles(guild);
+    } catch (error) {
+      console.error(`Unable to create default Hawk Bot roles in guild ${guild.id}:`, error);
+    }
     try {
       const owner = await guild.fetchOwner();
       try {
@@ -2024,6 +2604,9 @@
     for (const guild of client.guilds.cache.values()) {
       const inviteInitializationPromise = initializeInviteSnapshot(guild);
       inviteInitialization.set(guild.id, inviteInitializationPromise);
+      ensureDefaultGuildRoles(guild).catch(error => {
+        console.error(`Unable to initialize default Hawk Bot roles in guild ${guild.id}:`, error);
+      });
     }
     try {
       const { rows } = await pool.query('SELECT id, ends_at FROM giveaways WHERE status = $1', ['open']);
@@ -2050,6 +2633,14 @@
 
   async function start() {
     await initializeDatabase();
+    const dashboard = createDashboardServer({
+      client,
+      pool,
+      getGuildSettings,
+      updateGuildSettings,
+      postTicketPanel
+    });
+    if (dashboard) await dashboard.start();
     await client.login(process.env.DISCORD_TOKEN);
   }
 
