@@ -26,7 +26,15 @@ async function initializeDatabase() {
       leave_banner TEXT,
       ticket_category_id TEXT,
       ticket_staff_role_id TEXT,
+      ticket_panel_channel_id TEXT,
+      giveaway_manager_role_id TEXT,
+      channel_manager_role_id TEXT,
+      bot_manager_role_id TEXT,
       application_channel_id TEXT,
+      application_name TEXT,
+      application_description TEXT,
+      application_emoji TEXT,
+      application_questions_enabled BOOLEAN NOT NULL DEFAULT FALSE,
       application_questions JSONB NOT NULL DEFAULT '[]'::jsonb,
       application_review_channel_id TEXT,
       application_staff_role_id TEXT,
@@ -38,6 +46,14 @@ async function initializeDatabase() {
       scamguard_terms JSONB NOT NULL DEFAULT '[]'::jsonb
     );
     ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS application_review_channel_id TEXT;
+    ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS ticket_panel_channel_id TEXT;
+    ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS giveaway_manager_role_id TEXT;
+    ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS channel_manager_role_id TEXT;
+    ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS bot_manager_role_id TEXT;
+    ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS application_name TEXT;
+    ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS application_description TEXT;
+    ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS application_emoji TEXT;
+    ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS application_questions_enabled BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS application_staff_role_id TEXT;
     ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS transcript_channel_id TEXT;
     ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS moderation_log_channel_id TEXT;
@@ -67,6 +83,31 @@ async function initializeDatabase() {
       user_id TEXT NOT NULL,
       strikes INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (guild_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS moderation_history (
+      id TEXT PRIMARY KEY,
+      guild_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      actor_id TEXT,
+      action TEXT NOT NULL,
+      reason TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS moderation_guard_events (
+      id TEXT PRIMARY KEY,
+      guild_id TEXT NOT NULL,
+      actor_id TEXT NOT NULL,
+      action_type TEXT NOT NULL,
+      target_id TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS moderation_role_holds (
+      id TEXT PRIMARY KEY,
+      guild_id TEXT NOT NULL,
+      actor_id TEXT NOT NULL,
+      role_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE TABLE IF NOT EXISTS auto_replies (
       guild_id TEXT NOT NULL,
@@ -125,9 +166,11 @@ async function initializeDatabase() {
       host_id TEXT NOT NULL,
       prize TEXT NOT NULL,
       winner_count INTEGER NOT NULL DEFAULT 1,
+      required_role_id TEXT,
       ends_at TIMESTAMPTZ NOT NULL,
       status TEXT NOT NULL DEFAULT 'open'
     );
+    ALTER TABLE giveaways ADD COLUMN IF NOT EXISTS required_role_id TEXT;
     CREATE TABLE IF NOT EXISTS giveaway_entries (
       giveaway_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
@@ -152,6 +195,10 @@ async function initializeDatabase() {
       ON member_stats (guild_id, xp DESC);
     CREATE INDEX IF NOT EXISTS invite_joins_inviter_idx
       ON invite_joins (guild_id, inviter_id);
+    CREATE INDEX IF NOT EXISTS moderation_guard_events_actor_idx
+      ON moderation_guard_events (guild_id, actor_id, created_at);
+    CREATE INDEX IF NOT EXISTS moderation_history_member_idx
+      ON moderation_history (guild_id, user_id, action);
   `);
 }
 
