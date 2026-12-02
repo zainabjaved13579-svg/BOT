@@ -26,7 +26,7 @@
         .setDescription('Check whether the bot and its database are responding.'),
       new SlashCommandBuilder()
         .setName('refresh')
-        .setDescription('Refresh slash commands for this server (owner or permission-granted member).'),
+        .setDescription('Refresh slash commands for this server (Manage Server or an authorized role).'),
       new SlashCommandBuilder()
         .setName('profile')
         .setDescription('View a server member profile and level.')
@@ -43,6 +43,13 @@
       new SlashCommandBuilder()
         .setName('ticket')
         .setDescription('Manage ticket panels, themes, access, transcripts, and review.')
+        .addSubcommand(sub => sub.setName('setup').setDescription('Quick setup: pick channels and staff role (creates Hawk Ticket Staff when missing).')
+          .addChannelOption(option => option.setName('category').setDescription('Category for private ticket channels'))
+          .addRoleOption(option => option.setName('staff_role').setDescription('Role allowed to view, claim, close, and review tickets'))
+          .addChannelOption(option => option.setName('transcript_channel').setDescription('Private channel for closed ticket transcripts'))
+          .addChannelOption(option => option.setName('review_channel').setDescription('Channel for completed staff applications'))
+          .addChannelOption(option => option.setName('panel_channel').setDescription('Channel where members open tickets'))
+          .addRoleOption(option => option.setName('staff_role_to_apply').setDescription('Role given to accepted staff applicants')))
         .addSubcommand(sub => sub.setName('panel').setDescription('Post the ticket categories and themes.')
           .addChannelOption(option => option.setName('channel').setDescription('Channel for the panel').setRequired(true)))
         .addSubcommand(sub => sub.setName('settings').setDescription('Configure ticket access and archive channels.')
@@ -50,7 +57,8 @@
           .addRoleOption(option => option.setName('staff_role').setDescription('Role that can view tickets'))
           .addChannelOption(option => option.setName('transcript_channel').setDescription('Private channel for closed ticket transcripts'))
           .addChannelOption(option => option.setName('review_channel').setDescription('Channel where completed applications are reviewed'))
-          .addRoleOption(option => option.setName('staff_role_to_apply').setDescription('Role granted when staff applications are accepted')))
+          .addRoleOption(option => option.setName('staff_role_to_apply').setDescription('Role granted when staff applications are accepted'))
+          .addChannelOption(option => option.setName('panel_channel').setDescription('Channel where members open tickets')))
         .addSubcommand(sub => sub.setName('theme-add').setDescription('Add a selectable support/application ticket theme.')
           .addStringOption(option => option.setName('name').setDescription('Theme name shown on the ticket panel').setRequired(true).setMaxLength(80))
           .addStringOption(option => option.setName('description').setDescription('Short description shown on the panel').setRequired(true).setMaxLength(100))
@@ -65,14 +73,18 @@
       new SlashCommandBuilder()
         .setName('application')
         .setDescription('Configure the staff application panel and questions.')
-        .addSubcommand(sub => sub.setName('setup').setDescription('Post an application panel and review workflow.')
+        .addSubcommand(sub => sub.setName('setup').setDescription('Design the application panel and optional question form.')
           .addChannelOption(option => option.setName('channel').setDescription('Channel for the application panel').setRequired(true))
-          .addStringOption(option => option.setName('questions').setDescription('One question per line').setRequired(true).setMaxLength(4000))
+          .addStringOption(option => option.setName('name').setDescription('Application form title').setRequired(true).setMaxLength(80))
+          .addStringOption(option => option.setName('description').setDescription('What applicants should know').setRequired(true).setMaxLength(1000))
+          .addStringOption(option => option.setName('emoji').setDescription('Emoji shown on the application panel').setRequired(true).setMaxLength(100))
+          .addBooleanOption(option => option.setName('questions_enabled').setDescription('Ask applicants custom questions?').setRequired(true))
+          .addStringOption(option => option.setName('questions').setDescription('When enabled, enter one question per line').setMaxLength(4000))
           .addChannelOption(option => option.setName('review_channel').setDescription('Channel for completed applications and Accept/Reject buttons').setRequired(true))
           .addRoleOption(option => option.setName('staff_role').setDescription('Role to grant when an application is accepted'))),
       new SlashCommandBuilder()
         .setName('permissions')
-        .setDescription('Grant or remove command access for a role or member (server owner or global bot admin).')
+        .setDescription('Grant or remove command access for a role or member (Manage Server or an authorized role).')
         .addSubcommand(sub => sub.setName('grant').setDescription('Authorize a role or member for a command.')
           .addStringOption(option => option.setName('command').setDescription('Command to grant').setRequired(true).addChoices(...permissionChoices))
           .addRoleOption(option => option.setName('role').setDescription('Role to authorize'))
@@ -164,7 +176,8 @@
           .addChannelOption(option => option.setName('channel').setDescription('Giveaway channel').setRequired(true))
           .addStringOption(option => option.setName('prize').setDescription('Giveaway prize').setRequired(true).setMaxLength(200))
           .addIntegerOption(option => option.setName('duration').setDescription('Duration in minutes (1-10080)').setRequired(true).setMinValue(1).setMaxValue(10080))
-          .addIntegerOption(option => option.setName('winners').setDescription('Number of winners').setMinValue(1).setMaxValue(20))),
+          .addIntegerOption(option => option.setName('winners').setDescription('Number of winners').setMinValue(1).setMaxValue(20))
+          .addRoleOption(option => option.setName('required_role').setDescription('Optional role required to enter'))),
       new SlashCommandBuilder()
         .setName('play')
         .setDescription('Play a YouTube song in your current voice channel.')
@@ -180,7 +193,7 @@
         .setDescription('Get a direct message with this bot’s commands.'),
       new SlashCommandBuilder()
         .setName('clear')
-        .setDescription('Clear this channel (global admin, owner, or granted role; confirms first and notifies players).')
+        .setDescription('Clear this channel (Manage Messages or an authorized role; confirms first and notifies members).')
     ];
 
     module.exports = commands.map(command => command.toJSON());
